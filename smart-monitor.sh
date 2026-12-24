@@ -19,11 +19,22 @@ HOST_LABEL=${HOST_LABEL:-$(hostname)}
 log() { printf '%s [SMART] %s\n' "$(date -Is)" "$*"; }
 fail() { log "ERROR: $*"; exit 1; }
 
-# The bind mount must already exist: never silently create state on ephemeral storage.
-[[ -d $STATE_DIR && -w $STATE_DIR ]] || fail "State directory unavailable: $STATE_DIR"
-mountpoint -q "$STATE_DIR" || fail "State directory is not a mounted volume: $STATE_DIR"
+# State directory
+# For persistence across container restarts, map this directory
+# to persistent host storage using a Podman volume/bind mount.
+#   Example Quadlet configuration:
+#   Volume=/var/mnt/SMART:/state:rw
+# Without a persistent volume, execution state will be lost
+# when the container is removed or recreated.
+
+mkdir -p "$STATE_DIR"
+
+# Prevent simultaneous monitoring instances.
 exec 9>"$STATE_DIR/monitor.lock"
-flock -n 9 || { log 'Another monitor instance is running; exiting'; exit 0; }
+flock -n 9 || {
+    log "Another monitoring instance is already running; exiting"
+    exit 0
+}
 
 RUN_FILE="$STATE_DIR/run"
 QUEUE_FILE="$STATE_DIR/queue"
