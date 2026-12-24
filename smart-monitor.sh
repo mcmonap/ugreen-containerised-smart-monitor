@@ -29,13 +29,6 @@ fail() { log "ERROR: $*"; exit 1; }
 
 mkdir -p "$STATE_DIR"
 
-# Prevent simultaneous monitoring instances.
-exec 9>"$STATE_DIR/monitor.lock"
-flock -n 9 || {
-    log "Another monitoring instance is already running; exiting"
-    exit 0
-}
-
 RUN_FILE="$STATE_DIR/run"
 QUEUE_FILE="$STATE_DIR/queue"
 CURRENT_FILE="$STATE_DIR/current"
