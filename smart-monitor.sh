@@ -110,7 +110,6 @@ wait_nvme() {
   while (( SECONDS < deadline )); do
     raw=$(nvme_log "$dev") || { echo INCOMPLETE; return; }
     read -r op code outcome < <(nvme_status "$raw")
-    log "NVMe $dev: operation=$op, latest-code=$code, result=$outcome"
     [[ $op =~ ^[0-9]+$ ]] || { echo INCOMPLETE; return; }
     if (( op == 0 )); then
       if [[ $code == "$expected" && $outcome =~ ^[0-9]+$ ]]; then
@@ -127,7 +126,6 @@ wait_ata() {
   while (( SECONDS < deadline )); do
     json=$(smart_json "$dev")
     status=$(jq -r '.ata_smart_data.self_test.status.string // "unknown"' <<< "$json" 2>/dev/null || echo unknown)
-    log "ATA $dev: $status"
     if [[ ${status,,} == *'in progress'* ]]; then sleep "$POLL_INTERVAL"; continue; fi
     record=$(jq -c '.ata_smart_self_test_log.standard.table[0] // empty' <<< "$json" 2>/dev/null || true)
     type=$(jq -r '.type.string // ""' <<< "$record" 2>/dev/null || true)
