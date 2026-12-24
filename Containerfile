@@ -4,6 +4,7 @@ FROM alpine:3.23
 RUN apk add --no-cache \
     bash \
     smartmontools \
+    nvme-cli \
     mdadm \
     msmtp \
     ca-certificates \
