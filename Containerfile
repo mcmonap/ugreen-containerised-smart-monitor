@@ -7,7 +7,6 @@ RUN apk add --no-cache \
     mdadm \
     msmtp \
     ca-certificates \
-    util-linux \
     coreutils \
     jq \
     tzdata
