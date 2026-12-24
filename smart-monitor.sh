@@ -75,18 +75,101 @@ raid_report() {
     done
 }
 
-send_report() {
-    local serial=$1 dev=$2 verdict=$3 detail=$4 tmp
+# Summarise current SMART and RAID status without hiding the detailed report.
+# This is a health snapshot, not a guarantee that the device is fault-free.
+health_summary() {
+    local dev=$1 json health critical media spare threshold pending realloc uncorrected raidbad=0
+    json=$(smartctl -j -a "$dev" 2>/dev/null) || true
+    if [[ -z $json ]] || ! jq -e . >/dev/null 2>&1 <<< "$json"; then
+        printf 'WARNING|Unable to read SMART health data'
+        return
+    fi
+    health=$(jq -r 'if .smart_status.passed == null then "unknown" else .smart_status.passed end' <<< "$json")
+    if [[ $health == false ]]; then
+        printf 'CRITICAL|Drive reports failing SMART health'
+        return
+    fi
+    if [[ $health != true ]]; then
+        printf 'WARNING|SMART overall health status unavailable'
+        return
+    fi
+    if [[ $dev == /dev/nvme* ]]; then
+        critical=$(jq -r '.nvme_smart_health_information_log.critical_warning // 0' <<< "$json")
+        media=$(jq -r '.nvme_smart_health_information_log.media_errors // 0' <<< "$json")
+        spare=$(jq -r '.nvme_smart_health_information_log.available_spare // 100' <<< "$json")
+        threshold=$(jq -r '.nvme_smart_health_information_log.available_spare_threshold // 0' <<< "$json")
+        if (( critical > 0 || media > 0 || spare <= threshold )); then
+            printf 'WARNING|NVMe health warning, media errors or low spare capacity'
+            return
+        fi
+    else
+        realloc=$(jq -r '[.ata_smart_attributes.table[]? | select(.id == 5) | .raw.value] | .[0] // 0' <<< "$json")
+        pending=$(jq -r '[.ata_smart_attributes.table[]? | select(.id == 197) | .raw.value] | .[0] // 0' <<< "$json")
+        uncorrected=$(jq -r '[.ata_smart_attributes.table[]? | select(.id == 198) | .raw.value] | .[0] // 0' <<< "$json")
+        if (( realloc > 0 || pending > 0 || uncorrected > 0 )); then
+            printf 'WARNING|HDD reports reallocated, pending or uncorrectable sectors'
+            return
+        fi
+    fi
+    printf 'OK|No immediate SMART warnings detected'
+
+}
+
+send_raid_report() {
+    [[ $INCLUDE_RAID == true ]] || return 0
+    local dir value status=OK message='All discovered RAID arrays report no degradation' tmp
+    local found=0
+    for dir in /sys/block/md*/md/degraded; do
+        [[ -f $dir ]] || continue
+        found=1
+        value=$(cat "$dir" 2>/dev/null || echo unknown)
+        if [[ ! $value =~ ^[0-9]+$ ]]; then
+            status=WARNING; message='Unable to read an MD degraded counter'
+        elif (( value > 0 )); then
+            status=CRITICAL; message='One or more RAID arrays are degraded'
+            break
+        fi
+    done
+    if (( ! found )); then
+        status=WARNING; message='No Linux MD arrays discovered'
+    fi
     tmp=$(mktemp)
     {
+        printf 'SUMMARY: %s - %s\n\nHost: %s\nDate: %s\n' "$status" "$message" "$HOST_LABEL" "$(date -Is)"
+        raid_report
+    } > "$tmp"
+    if { printf 'From: %s\nTo: %s\nSubject: [NAS RAID] %s - %s\nContent-Type: text/plain; charset=UTF-8\n\n' \
+        "$MAIL_FROM" "$MAIL_TO" "$status" "$HOST_LABEL"; cat "$tmp"; } |
+        msmtp --host="$SMTP_HOST" --port="$SMTP_PORT" --auth=off \
+          --tls="$SMTP_TLS" --tls-starttls=on --from="$MAIL_FROM" "$MAIL_TO"; then
+        log "RAID report emailed ($status)"
+    else
+        log 'WARNING: RAID email delivery failed'
+    fi
+    rm -f "$tmp"
+}
+
+send_report() {
+    local serial=$1 dev=$2 verdict=$3 detail=$4 tmp summary level message
+    summary=$(health_summary "$dev")
+    level=${summary%%|*}
+    message=${summary#*|}
+    case "$verdict" in
+        FAIL) level=CRITICAL; message="SMART self-test failed: $detail" ;;
+        INCOMPLETE|SKIPPED) level=WARNING; message="SMART test $verdict: $detail" ;;
+        PASS) message="SMART self-test passed. $message" ;;
+        SNAPSHOT) message="Health snapshot only. $message" ;;
+    esac
+    tmp=$(mktemp)
+    {
+        printf 'SUMMARY: %s - %s\n\n' "$level" "$message"
         printf 'Host: %s\nDrive: %s\nSerial: %s\nResult: %s\nDetails: %s\nTime: %s\n' \
             "$HOST_LABEL" "$dev" "$serial" "$verdict" "$detail" "$(date -Is)"
         printf '\n=== SMART details ===\n'
         smartctl -a "$dev" 2>&1 || true
-        raid_report
     } > "$tmp"
     if { printf 'From: %s\nTo: %s\nSubject: [NAS SMART] %s - %s\nContent-Type: text/plain; charset=UTF-8\n\n' \
-        "$MAIL_FROM" "$MAIL_TO" "$verdict" "$serial"; cat "$tmp"; } |
+        "$MAIL_FROM" "$MAIL_TO" "$level" "$serial"; cat "$tmp"; } |
         msmtp --host="$SMTP_HOST" --port="$SMTP_PORT" --auth=off \
           --tls="$SMTP_TLS" --tls-starttls=on --from="$MAIL_FROM" "$MAIL_TO"; then
         log "Email sent: $serial ($verdict)"
@@ -295,5 +378,6 @@ while IFS= read -r serial; do
     fi
     printf '%s\n' "$serial" >> "$DONE"
 done < "$QUEUE"
+send_raid_report
 rm -f "$RUN" "$QUEUE" "$DONE" "$CURRENT"
 log 'Monthly SMART run complete'
