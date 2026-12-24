@@ -1,4 +1,4 @@
-FROM alpine:3.23
+FROM alpine:latest
 
 # Install monitoring and email utilities
 RUN apk add --no-cache \
