@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# NAS SMART monitor: sequential ATA HDD self-tests, NVMe health snapshots, RAID report.
+# Run with 'scheduled' to begin or 'resume' after reboot. Bind /state to persistent storage.
 set -Eeuo pipefail
 
 STATE_DIR=${STATE_DIR:-/state}
@@ -6,203 +8,292 @@ INCLUDE_HDD=${INCLUDE_HDD:-true}
 INCLUDE_NVME=${INCLUDE_NVME:-true}
 INCLUDE_USB=${INCLUDE_USB:-false}
 INCLUDE_RAID=${INCLUDE_RAID:-true}
-HDD_TEST_TYPE=${HDD_TEST_TYPE:-long}
+SMART_TEST_TYPE=${SMART_TEST_TYPE:-long}
 POLL_INTERVAL=${POLL_INTERVAL:-900}
+MAX_TEST_SECONDS=${MAX_TEST_SECONDS:-259200}
 SMTP_HOST=${SMTP_HOST:-smtp.host.com}
 SMTP_PORT=${SMTP_PORT:-25}
+SMTP_TLS=${SMTP_TLS:-on}
 MAIL_FROM=${MAIL_FROM:-nas@home.com}
 MAIL_TO=${MAIL_TO:-admin@home.com}
-SMTP_TLS=${SMTP_TLS:-on}
 MODE=${1:-scheduled}
 HOST_LABEL=${HOST_LABEL:-$(hostname)}
 
 log() { printf '%s [SMART] %s\n' "$(date -Is)" "$*"; }
-fail() { log "ERROR: $*"; exit 1; }
-
-# State directory
-# For persistence across container restarts, map this directory
-# to persistent host storage using a Podman volume/bind mount.
-#   Example Quadlet configuration:
-#   Volume=/var/mnt/SMART:/state:rw
-# Without a persistent volume, execution state will be lost
-# when the container is removed or recreated.
-
+die() { log "ERROR: $*"; exit 1; }
+[[ $MODE == scheduled || $MODE == resume ]] || die 'Usage: smart-monitor.sh [scheduled|resume]'
+[[ $SMART_TEST_TYPE == long || $SMART_TEST_TYPE == short || $SMART_TEST_TYPE == none ]] || die 'SMART_TEST_TYPE must be long, short or none'
+[[ $POLL_INTERVAL =~ ^[0-9]+$ && $POLL_INTERVAL -gt 0 ]] || die 'Invalid POLL_INTERVAL'
 mkdir -p "$STATE_DIR"
+RUN="$STATE_DIR/run"
+QUEUE="$STATE_DIR/queue"
+CURRENT="$STATE_DIR/current"
+DONE="$STATE_DIR/done"
 
-RUN_FILE="$STATE_DIR/run"
-QUEUE_FILE="$STATE_DIR/queue"
-CURRENT_FILE="$STATE_DIR/current"
-DONE_FILE="$STATE_DIR/done"
-
-mail_report() {
-    local subject=$1 body=$2
-    if { printf 'From: %s\nTo: %s\nSubject: %s\nContent-Type: text/plain; charset=UTF-8\n\n' "$MAIL_FROM" "$MAIL_TO" "$subject"; cat "$body"; } |
-        msmtp --host="$SMTP_HOST" --port="$SMTP_PORT" --auth=off --tls="$SMTP_TLS" --tls-starttls=on --from="$MAIL_FROM" "$MAIL_TO"; then
-        log "Email accepted: $subject"
-    else
-        log "WARNING: Email delivery failed: $subject"
-        return 1
-    fi
-}
-
-# Enumerate host sysfs disk entries.  USB drives are optional; NVMe health is read-only.
+# Avoid fragile device names in persistent state: the serial is the identity.
+# Lines: serial<TAB>device<TAB>transport<TAB>rotational<TAB>model.
 discover() {
-    local sys name dev transport model serial rotational
+    local sys name dev transport rotational json serial model
     for sys in /sys/block/sd* /sys/block/nvme*n1; do
         [[ -e $sys/device ]] || continue
-        name=${sys##*/}; dev="/dev/$name"
+        name=${sys##*/}; dev=/dev/$name
         [[ -b $dev ]] || continue
         if [[ $name == nvme* ]]; then
             [[ $INCLUDE_NVME == true ]] || continue
             transport=nvme
+        elif [[ $(readlink -f "$sys/device") == *'/usb'* ]]; then
+            [[ $INCLUDE_USB == true ]] || continue
+            transport=usb
         else
-            if readlink -f "$sys/device" | grep -q '/usb'; then
-                [[ $INCLUDE_USB == true ]] || continue
-                transport=usb
-            else
-                transport=sata
-            fi
+            transport=sata
         fi
-        model=$(smartctl -j -i "$dev" 2>/dev/null | jq -r '.model_name // .model_family // empty' || true)
-        serial=$(smartctl -j -i "$dev" 2>/dev/null | jq -r '.serial_number // empty' || true)
-        [[ -n $serial ]] || { log "Skipping $dev: no SMART serial"; continue; }
         rotational=$(cat "$sys/queue/rotational")
+        json=$(smartctl -j -i "$dev" 2>/dev/null) || true
+        [[ -n ${json:-} ]] || { log "Cannot identify $dev" >&2; continue; }
+        serial=$(jq -r '.serial_number // empty' <<< "$json")
+        model=$(jq -r '.model_name // .model_family // "unknown"' <<< "$json")
+        [[ -n $serial ]] || { log "No serial for $dev" >&2; continue; }
         printf '%s\t%s\t%s\t%s\t%s\n' "$serial" "$dev" "$transport" "$rotational" "$model"
-    done | sort -u -k1,1
+    done | sort -k1,1 -u
 }
-
-resolve_serial() {
-    local serial=$1 line
-    while IFS=$'\t' read -r s dev transport rotational model; do
-        if [[ $s == "$serial" ]]; then printf '%s' "$dev"; return 0; fi
+resolve() {
+    local wanted=$1 serial dev transport rota model
+    while IFS=$'\t' read -r serial dev transport rota model; do
+        if [[ $serial == "$wanted" ]]; then printf '%s' "$dev"; return 0; fi
     done < <(discover)
     return 1
 }
 
 raid_report() {
     [[ $INCLUDE_RAID == true ]] || return 0
-    printf '\n=== Linux MD RAID ===\n'
+    printf '\n=== Linux software RAID ===\n'
     cat /proc/mdstat 2>&1 || true
-    local sys
-    for sys in /sys/block/md*/md; do
-        [[ -d $sys ]] || continue
-        printf '\n%s\n' "${sys%/md}"
-        mdadm --detail "/dev/$(basename "${sys%/md}")" 2>&1 || true
+    local dir
+    for dir in /sys/block/md*/md; do
+        [[ -d $dir ]] || continue
+        mdadm --detail "/dev/$(basename "${dir%/md}")" 2>&1 || true
     done
 }
 
-# SMART's newest ATA self-test entry is used only when it changes from the
-# baseline saved before starting; an old PASS cannot be mistaken for a new one.
-newest_test() {
-    smartctl -j -l selftest "$1" 2>/dev/null | jq -c '.ata_smart_self_test_log.standard.table[0] // empty' || true
-}
-test_status() {
-    smartctl -j -c "$1" 2>/dev/null | jq -r '.ata_smart_data.self_test.status.string // empty' || true
-}
-
-report_disk() {
-    local serial=$1 dev=$2 verdict=$3 kind=$4 tmp
+send_report() {
+    local serial=$1 dev=$2 verdict=$3 detail=$4 tmp
     tmp=$(mktemp)
     {
-        printf 'Host: %s\nSerial: %s\nDevice: %s\nResult: %s\nMode: %s\nDate: %s\n' "$HOST_LABEL" "$serial" "$dev" "$verdict" "$kind" "$(date -Is)"
-        printf '\n=== SMART information ===\n'
+        printf 'Host: %s\nDrive: %s\nSerial: %s\nResult: %s\nDetails: %s\nTime: %s\n' \
+            "$HOST_LABEL" "$dev" "$serial" "$verdict" "$detail" "$(date -Is)"
+        printf '\n=== SMART details ===\n'
         smartctl -a "$dev" 2>&1 || true
         raid_report
     } > "$tmp"
-    mail_report "[NAS SMART] $verdict - $serial" "$tmp" || true
+    if { printf 'From: %s\nTo: %s\nSubject: [NAS SMART] %s - %s\nContent-Type: text/plain; charset=UTF-8\n\n' \
+        "$MAIL_FROM" "$MAIL_TO" "$verdict" "$serial"; cat "$tmp"; } |
+        msmtp --host="$SMTP_HOST" --port="$SMTP_PORT" --auth=off \
+          --tls="$SMTP_TLS" --tls-starttls=on --from="$MAIL_FROM" "$MAIL_TO"; then
+        log "Email sent: $serial ($verdict)"
+    else
+        log "WARNING: Email failed: $serial ($verdict)"
+    fi
     rm -f "$tmp"
 }
 
-# State format: serial, pre-test newest log entry, start epoch, drive power-on hours.
-# Save BEFORE issuing the test command. If interrupted during launch, do not
-# start a second test automatically: report uncertainty instead.
-run_hdd() {
-    local serial=$1 dev baseline started hours current status newest verdict elapsed
-    dev=$(resolve_serial "$serial") || { log "Missing drive $serial"; return 1; }
-    if [[ -s $CURRENT_FILE ]]; then
-        IFS=$'\t' read -r serial baseline started hours < "$CURRENT_FILE"
-        dev=$(resolve_serial "$serial") || { log "Drive missing on resume: $serial"; return 1; }
-        log "Resuming inspection of $serial ($dev)"
+# Returns a compact representation of the newest ATA self-test entry, if any.
+latest_entry() {
+    smartctl -j -l selftest "$1" 2>/dev/null |
+        jq -c '.ata_smart_self_test_log.standard.table[0] // empty' || true
+}
+# Some devices return the last completed test status even after a new test starts.
+# Therefore we only declare completion when a NEW log entry is visible.
+active_test() {
+    local status
+    status=$(smartctl -j -c "$1" 2>/dev/null | jq -r '.ata_smart_data.self_test.status.string // "unknown"' || true)
+    [[ ${status,,} == *'in progress'* ]]
+}
+
+# NVMe controller tests are optional. The OACS bit 4 advertises support.
+# We use nvme-cli for the NVMe-specific self-test log, not ATA SMART fields.
+nvme_controller() { printf '%s' "${1%n1}"; }
+nvme_supported() {
+    local controller oacs
+    controller=$(nvme_controller "$1")
+    oacs=$(nvme id-ctrl "$controller" -o json 2>/dev/null | jq -r '.oacs // 0' || true)
+    [[ $oacs =~ ^[0-9]+$ ]] && (( (oacs & 16) != 0 ))
+}
+nvme_log() { nvme self-test-log "$(nvme_controller "$1")" -o json 2>/dev/null || true; }
+nvme_active() {
+    local operation
+    operation=$(nvme_log "$1" | jq -r '.current_operation // 0' || true)
+    [[ $operation =~ ^[0-9]+$ ]] && (( operation != 0 ))
+}
+nvme_latest() {
+    nvme_log "$1" | jq -c '.result[0] // empty' || true
+}
+
+# Current state: serial on line 1, baseline self-test entry on line 2,
+# start epoch on line 3, and phase ('pending' or 'started') on line 4.
+# 'pending' deliberately errs on the side of caution after a crash between
+# writing state and launching the test: it never blindly launches twice.
+process_hdd() {
+    local serial=$1 dev baseline start phase entry type result elapsed transport status_code test_code
+    if [[ -f $CURRENT ]]; then
+        mapfile -t state < "$CURRENT"
+        [[ ${state[0]:-} == "$serial" ]] || die 'Current state belongs to another drive'
+        baseline=${state[1]:-}; start=${state[2]:-0}; phase=${state[3]:-pending}; transport=${state[4]:-ata}
+        log "Resuming $serial ($phase)"
     else
-        status=$(test_status "$dev")
-        if [[ ${status,,} == *progress* || ${status,,} == *remaining* ]]; then
-            log "Existing test active on $serial; not starting another"
-            report_disk "$serial" "$dev" INCOMPLETE 'Pre-existing test' || true
-            return 1
-        fi
-        baseline=$(newest_test "$dev")
-        started=$(date +%s)
-        hours=$(smartctl -j -a "$dev" 2>/dev/null | jq -r '.power_on_time.hours // 0' || true)
-        printf '%s\t%s\t%s\t%s\n' "$serial" "$baseline" "$started" "$hours" > "$CURRENT_FILE.tmp"
-        mv "$CURRENT_FILE.tmp" "$CURRENT_FILE"
-        if ! smartctl -t "$HDD_TEST_TYPE" "$dev"; then
-            log "Test launch failed for $serial"
-            report_disk "$serial" "$dev" FAIL 'Test launch' || true
-            rm -f "$CURRENT_FILE"
-            return 1
-        fi
-        log "Started $HDD_TEST_TYPE test on $serial"
-    fi
-    while :; do
-        dev=$(resolve_serial "$serial") || { log "Drive disappeared: $serial"; return 1; }
-        status=$(test_status "$dev")
-        newest=$(newest_test "$dev")
-        elapsed=$(( $(date +%s) - started ))
-        if [[ ${status,,} == *progress* || ${status,,} == *remaining* ]]; then
-            if (( elapsed > 259200 )); then
-                log "Test timed out after 72 hours: $serial"
-                report_disk "$serial" "$dev" INCOMPLETE 'Timeout' || true
-                rm -f "$CURRENT_FILE"
-                return 1
+        dev=$(resolve "$serial") || { log "Missing $serial"; return 1; }
+        transport=ata
+        [[ $dev == /dev/nvme* ]] && transport=nvme
+        if [[ $transport == nvme ]]; then
+            if ! nvme_supported "$dev"; then
+                send_report "$serial" "$dev" SKIPPED 'NVMe controller does not advertise self-test support'
+                return 0
             fi
-            log "$serial: $status"
-            sleep "$POLL_INTERVAL"
-            continue
-        fi
-        if [[ -n $newest && $newest != "$baseline" ]]; then
-            verdict=$(jq -r '.status.string // "Unknown"' <<< "$newest")
-            if [[ ${verdict,,} == *"completed without error"* ]]; then verdict=PASS; else verdict=FAIL; fi
+            if nvme_active "$dev"; then
+                log "Existing NVMe self-test active on $serial"
+                return 2
+            fi
+            baseline=$(nvme_latest "$dev")
         else
-            verdict=INCOMPLETE
+            if active_test "$dev"; then
+                log "Existing ATA self-test active on $serial"
+                return 2
+            fi
+            baseline=$(latest_entry "$dev")
         fi
-        report_disk "$serial" "$dev" "$verdict" 'Extended HDD self-test'
-        rm -f "$CURRENT_FILE"
-        [[ $verdict == PASS ]]
-        return
+        start=$(date +%s)
+        printf '%s\n%s\n%s\npending\n%s\n' "$serial" "$baseline" "$start" "$transport" > "$CURRENT.tmp"
+        mv "$CURRENT.tmp" "$CURRENT"
+        # Persist 'pending' before issuing a device command.
+        if [[ $transport == nvme ]]; then
+            test_code=2
+            [[ $SMART_TEST_TYPE == short ]] && test_code=1
+            if nvme device-self-test "$(nvme_controller "$dev")" --self-test-code="$test_code"; then
+                started_ok=true
+            else
+                started_ok=false
+            fi
+        elif smartctl -t "$SMART_TEST_TYPE" "$dev"; then
+            started_ok=true
+        else
+            started_ok=false
+        fi
+        if [[ $started_ok != true ]]; then
+            log "Unable to start test on $serial"
+            send_report "$serial" "$dev" SKIPPED 'SMART test request rejected or unsupported; see SMART details'
+            rm -f "$CURRENT"
+            return 1
+        fi
+        printf '%s\n%s\n%s\nstarted\n%s\n' "$serial" "$baseline" "$start" "$transport" > "$CURRENT.tmp"
+        mv "$CURRENT.tmp" "$CURRENT"
+        phase=started
+        log "Started $SMART_TEST_TYPE test on $serial"
+    fi
+
+    while :; do
+        dev=$(resolve "$serial") || { log "Drive $serial is missing; preserving state"; return 2; }
+        if [[ $transport == nvme ]]; then
+            entry=$(nvme_latest "$dev")
+            if nvme_active "$dev"; then entry=$baseline; fi
+        else
+            entry=$(latest_entry "$dev")
+            if active_test "$dev"; then entry=$baseline; fi
+        fi
+        if [[ -n $entry && $entry != "$baseline" ]]; then
+            if [[ $transport == nvme ]]; then
+                # NVMe dsts: low nibble = result (0 means completed without error),
+                # bits 4-7 = test code (1 short, 2 extended).
+                status_code=$(jq -r '.dsts // -1' <<< "$entry")
+                [[ $status_code =~ ^[0-9]+$ ]] || { log "Unknown NVMe result format"; return 2; }
+                test_code=$(( (status_code >> 4) & 15 ))
+                result=$(( status_code & 15 ))
+                if [[ $SMART_TEST_TYPE == short && $test_code -ne 1 ]] ||
+                   [[ $SMART_TEST_TYPE == long && $test_code -ne 2 ]]; then
+                    log "Unexpected NVMe test type for $serial"
+                    return 2
+                fi
+                type="NVMe $SMART_TEST_TYPE"
+                if (( result == 0 )); then result="Completed without error"; else result="NVMe status code $result"; fi
+                passed=false
+                [[ $result == 'Completed without error' ]] && passed=true
+            else
+                type=$(jq -r '.type.string // ""' <<< "$entry")
+                result=$(jq -r '.status.string // "unknown"' <<< "$entry")
+                if [[ $SMART_TEST_TYPE == long && ${type,,} != *extended* && ${type,,} != *long* ]] ||
+                   [[ $SMART_TEST_TYPE == short && ${type,,} != *short* ]]; then
+                    log "Unexpected ATA self-test type on $serial: $type"
+                    return 2
+                fi
+                passed=$(jq -r '.status.passed // false' <<< "$entry")
+            fi
+            if [[ $passed == true ]]; then
+                send_report "$serial" "$dev" PASS "$type: $result"
+            else
+                send_report "$serial" "$dev" FAIL "$type: $result"
+            fi
+            rm -f "$CURRENT"
+            return 0
+        fi
+        elapsed=$(( $(date +%s) - start ))
+        if (( elapsed > MAX_TEST_SECONDS )); then
+            if { [[ $transport == nvme ]] && nvme_active "$dev"; } ||
+               { [[ $transport != nvme ]] && active_test "$dev"; }; then
+                log "Test still running after timeout on $serial; preserving state"
+                return 2
+            fi
+            send_report "$serial" "$dev" INCOMPLETE 'No new self-test log entry before timeout'
+            rm -f "$CURRENT"
+            return 1
+        fi
+        # A reboot may have interrupted the firmware test. We don't restart it
+        # automatically because that could overlap another test or hide a fault.
+        log "Waiting for new $SMART_TEST_TYPE result: $serial ($elapsed seconds elapsed)"
+        sleep "$POLL_INTERVAL"
     done
 }
 
-[[ $MODE == scheduled || $MODE == resume ]] || fail "Use scheduled or resume"
-if [[ $MODE == resume && ! -f $RUN_FILE ]]; then log 'Nothing to resume'; exit 0; fi
-if [[ $MODE == scheduled && ! -f $RUN_FILE ]]; then
-    log 'Starting monthly monitoring'
-    date -Is > "$RUN_FILE"
-    : > "$DONE_FILE"
-    : > "$QUEUE_FILE"
+if [[ $MODE == resume && ! -f $RUN ]]; then
+    log 'No interrupted run to resume'
+    exit 0
+fi
+if [[ $MODE == scheduled && ! -f $RUN ]]; then
+    log 'Starting monthly SMART run'
+    # Build the queue BEFORE marking the run active.
+    : > "$QUEUE.tmp"
     while IFS=$'\t' read -r serial dev transport rotational model; do
-        if [[ $transport == nvme ]]; then
-            report_disk "$serial" "$dev" HEALTH 'NVMe SMART health snapshot'
+        if [[ $transport != nvme && $INCLUDE_HDD != true ]]; then
             continue
         fi
-        [[ $INCLUDE_HDD == true && $rotational == 1 ]] || continue
-        printf '%s\n' "$serial" >> "$QUEUE_FILE"
+        if [[ $SMART_TEST_TYPE == none ]]; then
+            send_report "$serial" "$dev" SNAPSHOT 'SMART health snapshot (no self-test)'
+        elif [[ $transport == nvme ]]; then
+            printf '%s\n' "$serial" >> "$QUEUE.tmp"
+        elif [[ $INCLUDE_HDD == true && $rotational == 1 ]]; then
+            printf '%s\n' "$serial" >> "$QUEUE.tmp"
+        fi
     done < <(discover)
+    mv "$QUEUE.tmp" "$QUEUE"
+    : > "$DONE"
+    date -Is > "$RUN"
 fi
 
-# The current test must be handled first after a reboot, even if it is no
-# longer present in the queue file.
-if [[ -s $CURRENT_FILE ]]; then
-    IFS=$'\t' read -r serial _ < "$CURRENT_FILE"
-    run_hdd "$serial" || true
-    if [[ -s $CURRENT_FILE ]]; then fail "Cannot safely advance past $serial"; fi
-    grep -Fxq "$serial" "$DONE_FILE" || printf '%s\n' "$serial" >> "$DONE_FILE"
+[[ -f $QUEUE && -f $DONE ]] || die 'Incomplete state files; inspect /state before retrying'
+# Complete the interrupted test first. This also prevents skipping it when
+# device names change after a reboot.
+if [[ -f $CURRENT ]]; then
+    serial=$(head -n 1 "$CURRENT")
+    process_hdd "$serial" || rc=$?
+    if [[ -f $CURRENT ]]; then die "Unresolved test on $serial; will retry after reboot"; fi
+    grep -Fxq "$serial" "$DONE" || printf '%s\n' "$serial" >> "$DONE"
 fi
 while IFS= read -r serial; do
     [[ -n $serial ]] || continue
-    grep -Fxq "$serial" "$DONE_FILE" && continue
-    run_hdd "$serial" || true
-    [[ ! -s $CURRENT_FILE ]] || fail "Unresolved test on $serial"
-    printf '%s\n' "$serial" >> "$DONE_FILE"
-done < "$QUEUE_FILE"
-rm -f "$RUN_FILE" "$QUEUE_FILE" "$CURRENT_FILE" "$DONE_FILE"
-log 'Monthly monitoring complete'
+    grep -Fxq "$serial" "$DONE" && continue
+    rc=0
+    process_hdd "$serial" || rc=$?
+    if [[ -f $CURRENT || $rc -eq 2 ]]; then
+        die "Cannot safely advance past $serial; state retained"
+    fi
+    printf '%s\n' "$serial" >> "$DONE"
+done < "$QUEUE"
+rm -f "$RUN" "$QUEUE" "$DONE" "$CURRENT"
+log 'Monthly SMART run complete'
